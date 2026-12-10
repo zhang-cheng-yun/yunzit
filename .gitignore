@@ -1,0 +1,21 @@
+# yunzit 配置与忽略规则
+#
+# 本文件供 git 使用，忽略不应纳入版本控制的内容
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 本地测试产物
+*.tmp
+*.log
+
+# 注意：yunzit 本身的临时数据不会出现在本仓库中
+# （.yunzit 目录只存在于使用 yunzit 的项目里，不是本仓库的一部分）
