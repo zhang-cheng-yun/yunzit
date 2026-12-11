@@ -25,9 +25,10 @@ err()   { printf '%s[error]%s %s\n' "$C_RED" "$C_RST" "$*" >&2; }
 
 # ---------- 定位 yunzit 根目录 ----------
 find_yz_root() {
-  local d="$PWD"
+  local d
+  d=$(pwd -P) || return 1
   while :; do
-    if [ -d "$d/$YZ_DIR" ]; then
+    if [ -d "$d/$YZ_DIR" ] && [ ! -L "$d/$YZ_DIR" ]; then
       printf '%s\n' "$d"
       return 0
     fi
@@ -52,10 +53,53 @@ read_map_repos() {
 
 # ---------- 找所有 git ----------
 scan_git_repos() {
-  local root="$1"
-  ( cd "$root" && find . -name .git -prune -print 2>/dev/null ) \
-    | sed 's|^\./||; s|/\.git$||' \
-    | sort
+  local dir="$1" rel="${2:-.}" child
+  if [ -e "$dir/.git" ]; then
+    printf '%s\n' "$rel"
+    return
+  fi
+  for child in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    [ -d "$child" ] && [ ! -L "$child" ] || continue
+    [ "${child##*/}" = "$YZ_DIR" ] && continue
+    scan_git_repos "$child" "${rel%/}/${child##*/}" | sed 's|^\./||'
+  done
+}
+
+valid_name() {
+  case "$1" in ''|.|--all|*/*|*..*|*$'\n'*|*$'\r'*|*'|'*) err "名称不合法: $1"; return 1;; esac
+}
+
+repo_at() {
+  local root="$1" rel="$2" rp top
+  case "$rel" in ''|/*|..|../*|*/../*|*/..|*'|'*|*$'\n'*) return 1;; esac
+  rp=$(cd -- "$root/$rel" 2>/dev/null && pwd -P) || return 1
+  case "$rp" in "$root"|"$root"/*) ;; *) return 1;; esac
+  [ "$rp" = "$root" ] && [ "$rel" != . ] && return 1
+  [ -e "$rp/.git" ] || return 1
+  top=$(git -C "$rp" rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ "$top" = "$rp" ] || return 1
+  printf '%s\n' "$rp"
+}
+
+metadata_ok() {
+  local root="$1" d
+  for d in "$root/$YZ_DIR" "$root/$YZ_DIR/$OH_SNAP" "$root/$YZ_DIR/$YZ_ARCHIVE"; do
+    [ -d "$d" ] && [ ! -L "$d" ] || { err "元数据目录无效: $d"; return 1; }
+  done
+  for d in "$root/$YZ_DIR/$YZ_STATUS" "$root/$YZ_DIR/$YZ_MAP"; do
+    [ ! -L "$d" ] || return 1
+  done
+}
+
+lock_workspace() {
+  local root
+  root=$(find_yz_root) || return 1
+  metadata_ok "$root" || return 1
+  YZ_LOCK="$root/$YZ_DIR/.lock"
+  mkdir "$YZ_LOCK" 2>/dev/null || { err "工作区已锁定；确认无运行进程后才能手动移除 .lock"; return 1; }
+  trap 'rmdir -- "$YZ_LOCK" 2>/dev/null' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 }
 
 # ---------- 时间戳 ----------
@@ -126,15 +170,16 @@ cmd_csnap() {
     return 1
   fi
 
-  case "$name" in
-    */*|*..*|.) err "快照名称不能包含 '/' 或 '..'"; return 1 ;;
-  esac
+  valid_name "$name" || return 1
+  case "$name" in .*) err "不允许创建隐藏快照"; return 1;; esac
 
   local root
   root=$(find_yz_root) || { err "当前目录不在 yunzit 工作区内（未找到 $YZ_DIR）"; return 1; }
 
   local snap_dir
+  valid_name "$name" || return 1
   snap_dir=$(snap_dir_of "$root" "$name")
+  [ ! -L "$snap_dir" ] || return 1
   if [ -e "$snap_dir" ]; then
     err "快照已存在: $name"
     err "如需覆盖，请先 yunzit delsnap $name"
@@ -166,7 +211,7 @@ cmd_csnap() {
     printf 'created=%s\n' "$(now_stamp)"
     printf 'root=%s\n' "$root"
     printf 'yunzit_version=%s\n' "$YZ_VERSION"
-  } > "$snap_file"
+  } > "$snap_file" || return 1
 
   printf '%s\n' "----------------------------------------"
   info "正在抓取快照: $C_BLD$name$C_RST"
@@ -177,22 +222,26 @@ cmd_csnap() {
     [ -z "$rel" ] && continue
     repo_count=$((repo_count + 1))
 
-    local repo_path="$root/$rel"
-    if [ ! -d "$repo_path/.git" ] && [ ! -f "$repo_path/.git" ]; then
+    local repo_path
+    repo_path=$(repo_at "$root" "$rel") || repo_path=""
+    if [ -z "$repo_path" ]; then
       warn "跳过（已不是 git 仓）: $rel"
       fail_count=$((fail_count + 1))
       continue
     fi
 
     local branch sha
-    branch=$(git -C "$repo_path" rev-parse --abbrev-ref HEAD 2>/dev/null)
-    sha=$(git -C "$repo_path" rev-parse HEAD 2>/dev/null)
+    branch=$(read_original_branch "$repo_path") || {
+      err "分支名称不能写入当前快照格式: $rel"
+      fail_count=$((fail_count + 1)); continue
+    }
+    branch=${branch#refs/heads/}
+    sha=$(git -C "$repo_path" rev-parse --verify HEAD^{commit} 2>/dev/null) || sha=""
     if [ -z "$sha" ]; then
       warn "跳过（无法读取 HEAD，可能是空仓库）: $rel"
       fail_count=$((fail_count + 1))
       continue
     fi
-    [ "$branch" = "HEAD" ] && branch="(detached)"
 
     local dirty
     dirty=$(git -C "$repo_path" status --porcelain 2>/dev/null | wc -l)
@@ -201,11 +250,15 @@ cmd_csnap() {
       warn "未提交改动: $rel （$dirty 个文件）"
     fi
 
-    printf '%d|%s|%s|%s|%d|0\n' "$i" "$rel" "$branch" "$sha" "$dirty" >> "$snap_file"
+    printf '%d|%s|%s|%s|%d|0\n' "$i" "$rel" "$branch" "$sha" "$dirty" >> "$snap_file" || return 1
     printf '  %2d. %-50s %s %s\n' "$i" "$rel" "$C_CYN$branch$C_RST" "${sha:0:10}"
     i=$((i + 1))
   done <<< "$repos"
 
+  if [ "$fail_count" -gt 0 ] || [ "$repo_count" -eq 0 ]; then
+    rm -f -- "$snap_file"; rmdir -- "$snap_dir"
+    err "快照未完整创建"; return 1
+  fi
   printf '%s\n' "----------------------------------------"
   ok "快照完成: $name"
   printf '  %-12s %s\n' "位置:" "$snap_dir"
@@ -245,7 +298,7 @@ cmd_list() {
   printf '%s\n' "----------------------------------------"
 
   local d
-  for d in "$snap_root"/*/; do
+  for d in "$snap_root"/*/ "$snap_root"/.[!.]*/; do
     [ -d "$d" ] || continue
     found=1
     local name created nrepo mark
@@ -279,7 +332,9 @@ cmd_delsnap() {
   root=$(find_yz_root) || { err "当前目录不在 yunzit 工作区内（未找到 $YZ_DIR）"; return 1; }
 
   local snap_dir
+  valid_name "$name" || return 1
   snap_dir=$(snap_dir_of "$root" "$name")
+  [ ! -L "$snap_dir" ] || return 1
   if [ ! -d "$snap_dir" ]; then
     err "快照不存在: $name"
     return 1
@@ -359,275 +414,310 @@ cmd_root() {
 # =========================================================
 # applysnap <名称>
 # =========================================================
-cmd_applysnap() {
-  local name="$1"
-
-  if [ -z "$name" ]; then
-    err "用法: yunzit applysnap <快照名称>"
-    return 1
-  fi
-
-  local root
-  root=$(find_yz_root) || { err "当前目录不在 yunzit 工作区内（未找到 $YZ_DIR）"; return 1; }
-
-  local snap_dir
-  snap_dir=$(snap_dir_of "$root" "$name")
-  local snap_info="$snap_dir/info"
-  if [ ! -f "$snap_info" ]; then
-    err "快照不存在: $name"
-    return 1
-  fi
-
-  # 检查是否已经在某个快照里
-  local sf
-  sf=$(status_file_of "$root")
-  if [ -f "$sf" ] && grep -q '^snap=' "$sf"; then
-    local cur
-    cur=$(sed -n 's/^snap=//p' "$sf" | head -1)
-    err "当前已切入快照: $cur"
-    err "请先执行 yunzit outsnap 切出"
-    return 1
-  fi
-
-  # 生成 great_old_ones 记录文件
-  local tag
-  tag=$(now_tag)
-  local old_file="$snap_dir/great_old_ones-$tag"
-  local stash_msg="cy is coming $tag"
-
-  info "正在切入快照: $C_BLD$name$C_RST"
-  info "备份记录: $C_CYN$old_file$C_RST"
-  printf '%s\n' "----------------------------------------"
-
-  {
-    printf '# yunzit apply record\n'
-    printf '#\n'
-    printf '# 记录切入快照前每个仓的状态，供 outsnap 恢复使用。\n'
-    printf '# 仓库记录格式:\n'
-    printf '#   序号|相对路径|分支|commit|stash引用|stash的commit sha\n'
-    printf '#\n'
-    printf '#   stash引用: 有未提交改动时形如 stash@{0}；无改动时为 "-"\n'
-    printf '#   stash的commit sha: 用于可靠恢复，无改动时为 "-"\n'
-    printf '#\n'
-    printf 'snapshot=%s\n' "$name"
-    printf 'applied=%s\n' "$(now_stamp)"
-    printf 'root=%s\n' "$root"
-    printf 'stash_message=%s\n' "$stash_msg"
-  } > "$old_file"
-
-  local failed=0 applied=0 i=1
-  local -a failed_repos=()
-
-  while IFS='|' read -r idx rel branch sha dirty ignore; do
-    [ -z "$rel" ] && continue
-
-    # 跳过被忽略的仓
-    if [ "$ignore" = "1" ]; then
-      printf '  %2d. %-50s %s\n' "$i" "$rel" "${C_YEL}[忽略]${C_RST}"
-      i=$((i + 1))
-      continue
-    fi
-
-    local rp="$root/$rel"
-    if [ ! -d "$rp/.git" ] && [ ! -f "$rp/.git" ]; then
-      warn "跳过（不是 git 仓）: $rel"
-      failed=$((failed + 1))
-      failed_repos+=("$rel")
-      continue
-    fi
-
-    # --- 记录当前状态 ---
-    local cur_branch cur_sha
-    cur_branch=$(git -C "$rp" rev-parse --abbrev-ref HEAD 2>/dev/null)
-    [ "$cur_branch" = "HEAD" ] && cur_branch="(detached)"
-    cur_sha=$(git -C "$rp" rev-parse HEAD 2>/dev/null)
-
-    # --- 有未提交改动则 stash ---
-    local stash_ref="-" stash_sha="-"
-    local dirty_n
-    dirty_n=$(git -C "$rp" status --porcelain 2>/dev/null | wc -l)
-    if [ "$dirty_n" -gt 0 ]; then
-      if git -C "$rp" stash push -u -m "$stash_msg" >/dev/null 2>&1; then
-        stash_ref="stash@{0}"
-        stash_sha=$(git -C "$rp" rev-parse 'stash@{0}^{commit}' 2>/dev/null)
-        [ -z "$stash_sha" ] && stash_sha=$(git -C "$rp" rev-parse 'stash@{0}' 2>/dev/null)
-        printf '  %2d. %-50s %s\n' "$i" "$rel" "${C_YEL}stash 已保存${C_RST}"
-      else
-        warn "stash 失败: $rel"
-        failed=$((failed + 1))
-        failed_repos+=("$rel")
-        i=$((i + 1))
-        continue
-      fi
-    else
-      printf '  %2d. %-50s %s\n' "$i" "$rel" "无改动"
-    fi
-
-    # 写入记录
-    printf '%d|%s|%s|%s|%s|%s\n' "$i" "$rel" "$cur_branch" "$cur_sha" "$stash_ref" "$stash_sha" >> "$old_file"
-
-    # --- 切换到目标 commit ---
-    if git -C "$rp" checkout -q --detach "$sha" 2>/dev/null; then
-      applied=$((applied + 1))
-    else
-      warn "切换失败: $rel -> ${sha:0:10}"
-      failed=$((failed + 1))
-      failed_repos+=("$rel")
-    fi
-    i=$((i + 1))
-  done < <(grep -E '^[0-9]+\|' "$snap_info")
-
-  printf '%s\n' "----------------------------------------"
-
-  if [ "$failed" -gt 0 ]; then
-    err "切入过程中有 $failed 个仓失败，为保持状态一致，已回滚"
-    for r in "${failed_repos[@]}"; do
-      warn "  失败: $r"
-    done
-    # 回滚：按 old_file 恢复
-    warn "正在回滚..."
-    while IFS='|' read -r idx rel branch sha stash_ref stash_sha; do
-      case "$rel" in ''|'#'*) continue ;; esac
-      [ -z "$rel" ] && continue
-      local rp="$root/$rel"
-      [ -d "$rp/.git" ] || continue
-      git -C "$rp" checkout -q "$sha" 2>/dev/null || true
-      if [ "$stash_sha" != "-" ] && [ -n "$stash_sha" ]; then
-        git -C "$rp" stash apply "$stash_sha" >/dev/null 2>&1 || true
-      fi
-    done < <(grep -E '^[0-9]+\|' "$old_file")
-    return 1
-  fi
-
-  # 写入状态文件
-  {
-    printf 'snap=%s\n' "$name"
-    printf 'applied=%s\n' "$(now_stamp)"
-    printf 'record=%s\n' "$old_file"
-  } > "$sf"
-
-  ok "已切入快照: $name"
-  printf '  %-12s %s 个\n' "切换仓库:" "$applied"
-  printf '  %-12s %s\n' "备份记录:" "$old_file"
-  info "切出: yunzit outsnap"
+# 新恢复记录使用完整分支引用，不依赖 Git 为消歧生成的缩写。
+read_original_branch() {
+  local rp="$1" ref short rc
+  ref=$(git -C "$rp" symbolic-ref --quiet HEAD 2>/dev/null) || {
+    rc=$?
+    [ "$rc" = 1 ] || return 1
+    printf '%s\n' '(detached)'
+    return 0
+  }
+  case "$ref" in refs/heads/*) ;; *) return 1;; esac
+  short=${ref#refs/heads/}
+  case "$short" in ''|-*|*'|'*) return 1;; esac
+  git check-ref-format "$ref" >/dev/null || return 1
+  printf '%s\n' "$ref"
 }
 
-# =========================================================
-# outsnap
-# =========================================================
-cmd_outsnap() {
-  local root
-  root=$(find_yz_root) || { err "当前目录不在 yunzit 工作区内（未找到 $YZ_DIR）"; return 1; }
+# Git 的操作状态属于各自 worktree，路径由 Git 解析。
+check_repo_idle() {
+  local rp="$1" rel="$2" paths path unmerged
+  paths=$(cd -- "$rp" && git rev-parse \
+    --git-path MERGE_HEAD --git-path CHERRY_PICK_HEAD --git-path REVERT_HEAD \
+    --git-path REBASE_HEAD --git-path rebase-merge --git-path rebase-apply \
+    --git-path sequencer --git-path BISECT_START) || return 1
+  while IFS= read -r path; do
+    case "$path" in /*) ;; *) path="$rp/$path";; esac
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      err "仓库有未结束的 Git 操作: $rel (${path##*/})"
+      return 1
+    fi
+  done <<< "$paths"
+  unmerged=$(git -C "$rp" ls-files --unmerged) || return 1
+  [ -z "$unmerged" ] || { err "仓库索引有未合并条目: $rel"; return 1; }
+}
 
-  local sf
+write_lines_atomically() {
+  local destination="$1" temporary
+  shift
+  temporary=$(mktemp "${destination%/*}/.${destination##*/}.XXXXXX") || return 1
+  if { [ "$#" -eq 0 ] || printf '%s\n' "$@"; } > "$temporary" && [ ! -d "$destination" ] && mv -- "$temporary" "$destination"; then
+    return 0
+  fi
+  rm -f -- "$temporary"
+  return 1
+}
+
+write_recovery() {
+  local record="$1" name="$2" digest
+  shift 2
+  local -a lines=('recovery_format=3' 'branch_format=full-ref' "snapshot=$name" "$@" "end=$#")
+  digest=$(set -o pipefail; printf '%s\n' "${lines[@]}" | sha256sum) || return 1
+  write_lines_atomically "$record" "${lines[@]}" "sha256=${digest%% *}"
+}
+
+is_commit_id() { [[ "$1" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; }
+
+# 先验证整份记录，再交给切出流程。尾行校验仓库数和写入边界。
+read_recovery() {
+  local name="$1" record="$2" line rel branch sha target phase stash separators expected actual
+  local count=0
+  IFS= read -r expected < <(tail -n 1 -- "$record") || return 1
+  [[ "$expected" =~ ^sha256=[0-9a-f]{64}$ ]] || return 1
+  actual=$(set -o pipefail; head -n -1 -- "$record" | sha256sum) || return 1
+  [ "$expected" = "sha256=${actual%% *}" ] || return 1
+  local -A seen_paths=()
+  IFS= read -r line && [ "$line" = 'recovery_format=3' ] || return 1
+  IFS= read -r line && [ "$line" = 'branch_format=full-ref' ] || return 1
+  IFS= read -r line && [ "$line" = "snapshot=$name" ] || return 1
+  while IFS= read -r line; do
+    if [ "$line" = "end=$count" ]; then
+      [ "$count" -gt 0 ] && IFS= read -r line && [ "$line" = "$expected" ] || return 1
+      ! IFS= read -r line && [ -z "$line" ]
+      return
+    fi
+    separators=${line//[^|]/}
+    [ "${#separators}" = 5 ] || return 1
+    IFS='|' read -r rel branch sha target phase stash <<< "$line"
+    case "$rel" in ''|/*|..|../*|*/../*|*/..) return 1;; esac
+    [ -z "${seen_paths[$rel]+x}" ] || return 1
+    seen_paths[$rel]=1
+    case "$branch" in
+      '(detached)') ;;
+      refs/heads/*)
+        case "${branch#refs/heads/}" in ''|-*) return 1;; esac
+        git check-ref-format "$branch" >/dev/null || return 1
+        ;;
+      *) return 1;;
+    esac
+    is_commit_id "$sha" && is_commit_id "$target" || return 1
+    case "$phase/$stash" in
+      planned/-|saving/-|ready/-|done/-) ;;
+      ready/*|applying/*|done/*) is_commit_id "$stash" || return 1;;
+      *) return 1;;
+    esac
+    printf '%s\n' "$line"
+    count=$((count+1))
+  done
+  return 1
+}
+
+# 不检查工作区是否干净：恢复出的改动可能还在，用户也可能继续编辑。
+verify_done_repositories() {
+  local root="$1" line rel branch sha target phase stash rp actual_branch actual_sha failed=0
+  shift
+  for line in "$@"; do
+    IFS='|' read -r rel branch sha target phase stash <<< "$line"
+    [ "$phase" = done ] || continue
+    if ! rp=$(repo_at "$root" "$rel"); then
+      err "仓库 $rel 的阶段为 done，但找不到仓库"
+      failed=1; continue
+    fi
+    actual_branch=$(read_original_branch "$rp") || actual_branch='(无法读取分支)'
+    actual_sha=$(git -C "$rp" rev-parse --verify HEAD^{commit} 2>/dev/null) || actual_sha='(无法读取 HEAD)'
+    if [ "$actual_branch" != "$branch" ] || [ "$actual_sha" != "$sha" ]; then
+      err "仓库 $rel 的 done 状态不一致：应为 $branch @ $sha，实际为 $actual_branch @ $actual_sha"
+      failed=1
+    fi
+  done
+  [ "$failed" = 0 ]
+}
+
+cmd_applysnap() {
+  local name="${1:-}" root snap_dir sf record tag rel idx branch sha dirty ignore rp cur_branch cur_sha stash_sha state previous_stash other target n=0
+  valid_name "$name" || return 1
+  root=$(find_yz_root) || return 1
+  snap_dir=$(snap_dir_of "$root" "$name")
   sf=$(status_file_of "$root")
-
-  if [ ! -f "$sf" ] || ! grep -q '^snap=' "$sf"; then
-    err "当前不在快照切入状态，无需切出"
-    return 1
-  fi
-
-  local name record
-  name=$(sed -n 's/^snap=//p' "$sf" | head -1)
-  record=$(sed -n 's/^record=//p' "$sf" | head -1)
-
-  if [ -z "$record" ] || [ ! -f "$record" ]; then
-    err "找不到备份记录文件: ${record:-（未记录）}"
-    err "无法恢复。状态文件: $sf"
-    return 1
-  fi
-
-  info "正在切出快照: $C_BLD$name$C_RST"
-  info "依据记录: $C_CYN$record$C_RST"
-  printf '%s\n' "----------------------------------------"
-
-  local failed=0 restored=0
-  local -a failed_repos=()
-
-  while IFS='|' read -r idx rel branch sha stash_ref stash_sha; do
-    case "$rel" in ''|'#'*) continue ;; esac
-    [ -z "$rel" ] && continue
-
-    local rp="$root/$rel"
-    if [ ! -d "$rp/.git" ] && [ ! -f "$rp/.git" ]; then
-      warn "跳过（不是 git 仓）: $rel"
-      failed=$((failed + 1))
-      failed_repos+=("$rel")
-      continue
-    fi
-
-    # 先清理当前工作区（切回前应干净）
-    local dirty_n
-    dirty_n=$(git -C "$rp" status --porcelain 2>/dev/null | wc -l)
-    if [ "$dirty_n" -gt 0 ]; then
-      warn "仓内有未提交改动，可能覆盖失败: $rel"
-    fi
-
-    # 切回原分支/commit
-    local okc=0
-    if [ "$branch" = "(detached)" ]; then
-      git -C "$rp" checkout -q --detach "$sha" 2>/dev/null && okc=1
-    else
-      # 尝试切回分支，失败则退化为切 commit
-      if git -C "$rp" rev-parse --verify "refs/heads/$branch" >/dev/null 2>&1; then
-        git -C "$rp" checkout -q "$branch" 2>/dev/null && okc=1
-        # 分支可能不在原 commit 上，再 reset 到记录的 sha
-        [ "$okc" = 1 ] && git -C "$rp" reset -q --hard "$sha" 2>/dev/null
-      else
-        git -C "$rp" checkout -q --detach "$sha" 2>/dev/null && okc=1
-      fi
-    fi
-
-    if [ "$okc" != 1 ]; then
-      warn "切回失败: $rel -> ${sha:0:10}"
-      failed=$((failed + 1))
-      failed_repos+=("$rel")
-      continue
-    fi
-
-    # 恢复 stash
-    if [ "$stash_sha" != "-" ] && [ -n "$stash_sha" ]; then
-      if git -C "$rp" stash apply "$stash_sha" >/dev/null 2>&1; then
-        # 应用成功后丢弃该 stash（仅当它仍在栈顶或可定位时）
-        local sidx
-        sidx=$(git -C "$rp" stash list --format='%gd %H' 2>/dev/null | grep -F "$stash_sha" | head -1 | cut -d' ' -f1)
-        [ -n "$sidx" ] && git -C "$rp" stash drop "$sidx" >/dev/null 2>&1
-        printf '  %2d. %-50s %s\n' "$idx" "$rel" "${C_GRN}已恢复改动${C_RST}"
-      else
-        warn "stash 恢复失败: $rel （stash sha: $stash_sha）"
-        failed=$((failed + 1))
-        failed_repos+=("$rel")
-        continue
-      fi
-    else
-      printf '  %2d. %-50s %s\n' "$idx" "$rel" "已恢复"
-    fi
-    restored=$((restored + 1))
-  done < <(grep -E '^[0-9]+\|' "$record")
-
-  printf '%s\n' "----------------------------------------"
-
-  # 归档记录文件
-  local arch_dir="$root/$YZ_DIR/$YZ_ARCHIVE/$name"
-  mkdir -p "$arch_dir" || { err "无法创建归档目录: $arch_dir"; return 1; }
-  local arch_name
-  arch_name=$(basename "$record")
-  mv "$record" "$arch_dir/" || { err "归档失败: $record"; return 1; }
-
-  # 清空状态文件
-  : > "$sf"
-
-  if [ "$failed" -gt 0 ]; then
-    warn "有 $failed 个仓未能完整恢复，请手工检查"
-    for r in "${failed_repos[@]}"; do
-      warn "  未恢复: $r"
+  [ ! -L "$snap_dir" ] && [ ! -L "$snap_dir/info" ] && [ -f "$snap_dir/info" ] || return 1
+  [ ! -s "$sf" ] || { err "存在恢复状态，请先 outsnap"; return 1; }
+  local -A seen=() ids=()
+  local -a plan=()
+  while IFS='|' read -r idx rel branch sha dirty ignore; do
+    [ "$ignore" = 1 ] && continue
+    rp=$(repo_at "$root" "$rel") || { err "仓库无效: $rel"; return 1; }
+    [ -z "${seen[$rp]+x}" ] || { err "重复仓库: $rel"; return 1; }
+    [ -z "${ids[$idx]+x}" ] || { err "重复序号"; return 1; }
+    ids[$idx]=1
+    for other in "${!seen[@]}"; do
+      case "$rp/" in "$other/"*) err "拒绝重叠仓库"; return 1;; esac
+      case "$other/" in "$rp/"*) err "拒绝重叠仓库"; return 1;; esac
     done
-    err "状态已重置，但请检查上述仓"
+    seen[$rp]=1
+    check_repo_idle "$rp" "$rel" || return 1
+    is_commit_id "$sha" && git -C "$rp" cat-file -e "$sha^{commit}" || return 1
+    cur_sha=$(git -C "$rp" rev-parse --verify HEAD^{commit}) || return 1
+    cur_branch=$(read_original_branch "$rp") || { err "原分支名称不能写入恢复记录: $rel"; return 1; }
+    if [ "$rel" = . ]; then
+      git -C "$rp" check-ignore -q .yunzit/ || { err "根仓必须先忽略 .yunzit/"; return 1; }
+      [ -z "$(git -C "$rp" ls-files -- .yunzit)" ] && [ -z "$(git -C "$rp" ls-tree "$sha" -- .yunzit)" ] || { err "目标或当前版本跟踪元数据"; return 1; }
+    fi
+    plan+=("$rel|$cur_branch|$cur_sha|$sha|planned|-")
+  done < <(grep -E '^[0-9]+\|' "$snap_dir/info")
+  [ "${#plan[@]}" -gt 0 ] || { err "无有效受管理仓库"; return 1; }
+  tag="$(now_tag)-$$"
+  record="$snap_dir/great_old_ones-$tag"
+  [ ! -e "$record" ] && [ ! -L "$record" ] || return 1
+  write_recovery "$record" "$name" "${plan[@]}" || { err "无法写入恢复计划"; return 1; }
+  if ! write_lines_atomically "$sf" "snap=$name" "record=$YZ_DIR/$OH_SNAP/$name/${record##*/}"; then
+    rm -f -- "$record"
+    err "无法发布恢复状态"
+    return 1
   fi
+  local failed=0
+  for n in "${!plan[@]}"; do
+    IFS='|' read -r rel branch sha target _ _ <<< "${plan[n]}"
+    rp=$(repo_at "$root" "$rel") && check_repo_idle "$rp" "$rel" || { failed=1; break; }
+    if [ "$(read_original_branch "$rp")" != "$branch" ] || [ "$(git -C "$rp" rev-parse --verify HEAD^{commit})" != "$sha" ]; then
+      err "切入前分支或 HEAD 已改变: $rel"
+      failed=1; break
+    fi
+    state=$(git -C "$rp" status --porcelain --untracked-files=all) || { failed=1; break; }
+    stash_sha=-
+    if [ -n "$state" ]; then
+      previous_stash=$(git -C "$rp" rev-parse --verify refs/stash 2>/dev/null) || previous_stash=-
+      plan[n]="$rel|$branch|$sha|$target|saving|-"
+      write_recovery "$record" "$name" "${plan[@]}" || return 1
+      if ! git -C "$rp" stash push -u -m "cy is coming $tag"; then
+        err "stash 失败，保留恢复记录: $rel"; failed=1; break
+      fi
+      stash_sha=$(git -C "$rp" rev-parse --verify refs/stash^{commit}) || return 1
+      [ "$stash_sha" != "$previous_stash" ] || { err "未创建新 stash，需要人工检查: $rel"; return 1; }
+    fi
+    plan[n]="$rel|$branch|$sha|$target|ready|$stash_sha"
+    write_recovery "$record" "$name" "${plan[@]}" || return 1
+    state=$(git -C "$rp" status --porcelain --untracked-files=all) || { failed=1; break; }
+    [ -z "$state" ] || { err "stash 后仍有改动，停止切入: $rel"; failed=1; break; }
+    if ! git -C "$rp" checkout -q --no-overwrite-ignore --detach "$target"; then
+      failed=1; break
+    fi
+  done
+  if [ "$failed" = 1 ]; then
+    warn "切入失败，尝试恢复已记录仓库"
+    if cmd_outsnap; then warn "已回滚"; else err "回滚未完成，请检查恢复记录后重试"; fi
+    return 1
+  fi
+  ok "已切入快照: $name"
+}
 
+cmd_outsnap() {
+  local root sf name record filename rel branch sha stash_sha target phase rp state head short_branch sidx data n retry_repo='' retry_found=0
+  if [ "$#" -ne 0 ]; then
+    if [ "$#" -ne 2 ] || [ "$1" != --retry-stash ] || [ -z "$2" ]; then
+      err "用法: yunzit outsnap [--retry-stash <仓库相对路径>]"; return 1
+    fi
+    retry_repo="$2"
+  fi
+  root=$(find_yz_root) || return 1
+  sf=$(status_file_of "$root")
+  [ -s "$sf" ] || { err "当前没有恢复状态"; return 1; }
+  name=$(sed -n 's/^snap=//p' "$sf" | head -1)
+  valid_name "$name" || return 1
+  record=$(sed -n 's/^record=//p' "$sf" | head -1)
+  filename=${record##*/}
+  case "$filename" in great_old_ones-*) ;; *) return 1;; esac
+  record="$root/$YZ_DIR/$OH_SNAP/$name/$filename"
+  [ ! -L "$root/$YZ_DIR/$OH_SNAP/$name" ] && [ ! -L "$record" ] && [ -f "$record" ] || { err "找不到安全的恢复记录"; return 1; }
+  if ! data=$(read_recovery "$name" "$record" < "$record"); then
+    err "恢复记录完整性校验失败或格式不受支持: $record"
+    return 1
+  fi
+  local -a plan=()
+  mapfile -t plan <<< "$data"
+  verify_done_repositories "$root" "${plan[@]}" || return 1
+  local failed=0
+  for n in "${!plan[@]}"; do
+    IFS='|' read -r rel branch sha target phase stash_sha <<< "${plan[n]}"
+    if [ -n "$retry_repo" ]; then
+      [ "$phase" = applying ] && [ "$rel" = "$retry_repo" ] || continue
+      retry_found=1
+    fi
+    case "$phase" in
+      planned|done) continue;;
+      saving) err "stash 保存结果不确定，需人工核对: $rel"; failed=1; continue;;
+      applying)
+        if [ -z "$retry_repo" ]; then
+          err "stash 应用结果不确定: $rel。核对现场后可用 outsnap --retry-stash <仓库相对路径>"
+          failed=1; continue
+        fi
+        ;;
+    esac
+    rp=$(repo_at "$root" "$rel") && check_repo_idle "$rp" "$rel" || { failed=1; continue; }
+    state=$(git -C "$rp" status --porcelain --untracked-files=all) || { failed=1; continue; }
+    head=$(git -C "$rp" rev-parse --verify HEAD^{commit}) || { failed=1; continue; }
+    if [ -n "$state" ] || { [ "$head" != "$target" ] && [ "$head" != "$sha" ]; }; then
+      warn "仓库有新增改动或 HEAD 已改变: $rel"; failed=1; continue
+    fi
+    if [ "$phase" = applying ] && { [ "$head" != "$sha" ] || [ "$(read_original_branch "$rp")" != "$branch" ]; }; then
+      err "重试前必须保持原分支和原提交: $rel"; failed=1; continue
+    fi
+    if [ "$stash_sha" != - ] && ! git -C "$rp" cat-file -e "$stash_sha^{commit}"; then
+      err "找不到记录的 stash: $rel"; failed=1; continue
+    fi
+    if [ "$branch" = '(detached)' ]; then
+      git -C "$rp" checkout -q --no-overwrite-ignore --detach "$sha" || { failed=1; continue; }
+    else
+      short_branch=${branch#refs/heads/}
+      if [ "$(git -C "$rp" show-ref --verify --hash "$branch" 2>/dev/null)" != "$sha" ]; then
+        warn "原分支已移动或消失: $rel"; failed=1; continue
+      fi
+      git -C "$rp" checkout -q --no-guess --no-overwrite-ignore "$short_branch" -- || { failed=1; continue; }
+      [ "$(git -C "$rp" symbolic-ref --quiet HEAD)" = "$branch" ] && [ "$(git -C "$rp" rev-parse --verify HEAD^{commit})" = "$sha" ] || { err "恢复后分支或 HEAD 不匹配: $rel"; failed=1; continue; }
+    fi
+    if [ "$stash_sha" != - ]; then
+      plan[n]="$rel|$branch|$sha|$target|applying|$stash_sha"
+      write_recovery "$record" "$name" "${plan[@]}" || return 1
+      if ! git -C "$rp" stash apply --index "$stash_sha"; then
+        err "stash 恢复失败，保留 stash 与记录: $rel"; failed=1; continue
+      fi
+    fi
+    plan[n]="$rel|$branch|$sha|$target|done|$stash_sha"
+    write_recovery "$record" "$name" "${plan[@]}" || return 1
+    if [ "$stash_sha" != - ]; then
+      sidx=$(git -C "$rp" stash list --format='%gd %H' | awk -v sha="$stash_sha" '$2 == sha {print $1; exit}')
+      if [ -n "$sidx" ]; then git -C "$rp" stash drop "$sidx" || warn "已恢复但保留 stash: $rel"; fi
+    fi
+    ok "已恢复: $rel"
+  done
+  if [ -n "$retry_repo" ] && [ "$retry_found" = 0 ]; then
+    err "没有可重试 stash 的仓库: $retry_repo"; return 1
+  fi
+  [ "$failed" = 0 ] || { err "恢复未完成，状态已保留"; return 1; }
+  for n in "${!plan[@]}"; do
+    IFS='|' read -r rel branch sha target phase stash_sha <<< "${plan[n]}"
+    case "$phase" in
+      planned|done) ;;
+      *) info "仍有仓库待恢复，请运行 yunzit outsnap"; return 0;;
+    esac
+  done
+  verify_done_repositories "$root" "${plan[@]}" || return 1
+  local arch_dir="$root/$YZ_DIR/$YZ_ARCHIVE/$name"
+  [ ! -L "$arch_dir" ] && mkdir -p "$arch_dir" || return 1
+  [ ! -L "$arch_dir/$filename" ] || return 1
+  if [ -e "$arch_dir/$filename" ]; then
+    cmp -s "$record" "$arch_dir/$filename" || { err "归档内容不一致"; return 1; }
+  else
+    local tmp_arch
+    tmp_arch=$(mktemp "$arch_dir/.archive.XXXXXX") || return 1
+    if ! { cp -- "$record" "$tmp_arch" && mv -- "$tmp_arch" "$arch_dir/$filename"; }; then
+      rm -f -- "$tmp_arch"
+      return 1
+    fi
+  fi
+  write_lines_atomically "$sf" || return 1
+  rm -f -- "$record" || warn "未删除原恢复记录"
   ok "已切出快照: $name"
-  printf '  %-12s %s 个\n' "恢复仓库:" "$restored"
-  printf '  %-12s %s\n' "归档位置:" "$arch_dir/$arch_name"
 }
 
 # =========================================================
@@ -688,10 +778,11 @@ cmd_es() {
   fi
 
   local name="$arg"
+  valid_name "$name" || return 1
   local file="$2"
   local snap_arch="$arch_root/$name"
 
-  if [ ! -d "$snap_arch" ]; then
+  if [ ! -d "$snap_arch" ] || [ -L "$snap_arch" ]; then
     err "找不到该快照的归档: $name"
     return 1
   fi
@@ -734,6 +825,7 @@ yunzit - 多 git 仓库快照管理工具 v$YZ_VERSION
   yunzit delsnap <名称>         删除指定快照
   yunzit applysnap <名称>       切入快照（备份当前改动并切换）
   yunzit outsnap                切出快照（恢复切入前的状态）
+  yunzit outsnap --retry-stash <仓库相对路径>  核对现场后仅重试该仓的 stash
   yunzit es [名称] [文件]       查看/删除归档
   yunzit status                 查看当前工作区所有仓的状态
   yunzit root                   输出 yunzit 根目录的绝对路径
@@ -753,16 +845,15 @@ cmd_help() {
              将根目录和相对路径记录到 .yunzit/map 中。
   csnap      只记录每个仓的 commit 号，不保存未提交改动的内容。
              有未提交改动的仓会给出警告。
-  applysnap  依据快照 info 切换到对应 commit。切入前会：
-               1. 对每个未忽略的仓检查未提交改动，有则 git stash 保存
-                  （stash 消息格式: cy is coming <时间戳>）
-               2. 在快照目录生成 great_old_ones-<时间戳> 记录文件，
-                  保存每个仓的原分支、原 commit、stash 信息
-               3. 切换每个仓到快照指定的 commit（detached HEAD）
+  applysnap  依据快照 info 切换到对应 commit：
+               1. 预检全部受管理仓，遇到进行中的 Git 操作则停止切入
+               2. 写入 great_old_ones 恢复计划和活动状态
+               3. 逐仓保存未提交改动，记录进度，并切换到目标 commit
              被标为 ignore=1 的仓会被跳过。
-  outsnap    读取 great_old_ones 记录，恢复每个仓的原分支和 commit，
-             并 pop 回 stash 的改动。恢复完成后把记录文件归档到
-             .yunzit/Azathoth/<快照名>/，而不是删除。
+  outsnap    校验恢复记录，恢复原分支、提交、暂存区和工作区。
+             部分失败保留状态并返回非零。核对现场后可使用
+             --retry-stash <仓库相对路径> 重试指定仓。
+             所有需要恢复的仓完成后，记录会归档到 .yunzit/Azathoth/<快照名>/。
   es         管理归档。无参数列出全部归档；
              es <快照名> 删除该快照的全部归档；
              es <快照名> <文件名> 删除单个归档；
@@ -816,6 +907,9 @@ main() {
     return 0
   fi
 
+  case "$cmd" in
+    csnap|snap|delsnap|del|applysnap|outsnap|es) lock_workspace || return 1;;
+  esac
   case "$cmd" in
     init)      cmd_init "$@" ;;
     csnap|snap) cmd_csnap "$@" ;;

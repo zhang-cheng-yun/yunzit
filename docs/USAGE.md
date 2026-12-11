@@ -297,7 +297,7 @@ yunzit applysnap <快照名称>
 **处理流程**：
 
 1. 检查当前是否已处于切入状态（是则报错）
-2. 生成 `great_old_ones-<时间戳>` 备份文件
+2. 预检所有受管理仓。发现正在进行的 merge、rebase、cherry-pick、revert 或未合并索引时，切入会在改动任何仓之前退出。通过预检后，写入完整恢复计划和活动状态。
 3. 对每个快照中 `ignore=0` 的仓库：
    - 记录当前分支和 commit
    - 有未提交改动 → `git stash` 保存（消息：`cy is coming <时间戳>`）
@@ -307,7 +307,7 @@ yunzit applysnap <快照名称>
 **重要特性**：
 
 - **未提交改动会被自动 stash**，不会丢失（含未跟踪文件）
-- **任一仓失败会回滚全部**，保证状态一致
+- **切换失败时尝试回滚**；回滚不完整或结果不确定时保留恢复状态
 - 被标为 `ignore=1` 的仓完全不被触碰
 
 ---
@@ -328,14 +328,17 @@ yunzit outsnap
 2. 读取 `great_old_ones` 备份文件
 3. 对每个仓库：
    - 恢复原分支和 commit
-   - 用 `git stash apply` 恢复之前保存的改动
-4. 把备份文件归档到 `.yunzit/Azathoth/<快照名>/`
+   - 用 `git stash apply --index` 恢复之前保存的暂存区与工作区改动
+4. 所有仓恢复成功后，把备份文件归档到 `.yunzit/Azathoth/<快照名>/`
 5. 清空 `.yunzit/status`
 
 **说明**：
 
 - 归档文件**不会自动删除**，可用 `yunzit es` 管理
-- 切出后状态文件为空，可以再次切入其它快照
+- 完整切出后状态文件为空，可以再次切入其它快照
+- 若存在新增改动、原分支移动或其他恢复失败，返回非零并保留状态；解除故障后可重试。
+- `outsnap` 会先校验完整的恢复记录。当前格式带 `recovery_format=3`，旧活动记录无法用于切出。旧快照仍可用于新的切入。
+- 如果某个仓的 stash 应用结果不确定，普通切出会保留该仓的状态，继续处理其他仓。确认原分支和原提交仍在、索引与工作区没有上次应用留下的内容，并已备份和移走冲突文件后，可运行 `yunzit outsnap --retry-stash <仓库相对路径>`。仓库相对路径以 yunzit 工作区根为准。该命令仅重试指定仓。如还有待恢复仓，接着运行 `yunzit outsnap`。如果 stash 已部分应用，先人工核对并保存已恢复数据，再处理冲突。
 
 ---
 
@@ -468,7 +471,7 @@ yunzit csnap current
 yunzit applysnap v1.0.0
 
 # 3. 在旧版本上调试、测试...
-#    （此时你的改动会被记录在原 backup 中）
+#    （切入前的改动已备份；切入后新增的改动需要自行保存）
 
 # 4. 回到自己的版本
 yunzit outsnap
@@ -480,10 +483,10 @@ yunzit outsnap
 # 切入
 yunzit applysnap baseline
 
-# 做一些验证（不保存）
+# 做一些验证
 make test
 
-# 切出（丢弃验证时的临时改动）
+# 切出（若有新增改动则拒绝，先自行保存或明确清理后再试）
 yunzit outsnap
 ```
 
@@ -585,20 +588,15 @@ yunzit_version=0.2.0
 
 ### 5.3 `.yunzit/oh_snap/<名称>/great_old_ones-<时间戳>`
 
-切入时自动生成的备份文件，记录切入前每个仓的状态。
+切入前写入完整恢复计划。每条仓库记录依次记录相对路径、原分支完整引用（或 `(detached)`）、原提交、目标提交、恢复阶段和 stash SHA（无 stash 时为 `-`）。`end` 记录计划中的仓库数量，末行 SHA-256 校验此前所有内容。它能检测普通编辑或写入损坏，但不是防篡改认证：能修改记录的人也能重算摘要。归档前会复核已完成仓的原分支与 HEAD；stash 条目仍存在不代表未恢复（例如删除 stash 失败时）。
 
 ```
-# yunzit apply record
-#
-# 仓库记录格式:
-#   序号|相对路径|分支|commit|stash引用|stash的commit sha
-#
+recovery_format=3
+branch_format=full-ref
 snapshot=v1.1.0
-applied=2026-12-10 15:58:59
-root=/home/user/my-project
-stash_message=cy is coming 20261210-155859
-1|build|main|b9a59f9...|stash@{0}|95a7cda...
-2|kernel|main|2d32870...|-|-
+build|refs/heads/main|b9a59f9...|5c129fe...|ready|95a7cda...
+end=1
+sha256=<前面所有行的 SHA-256>
 ```
 
 **不要手工编辑**，这是切出的依据。
@@ -609,8 +607,7 @@ stash_message=cy is coming 20261210-155859
 
 ```
 snap=v1.1.0
-applied=2026-12-10 16:00:00
-record=/home/user/my-project/.yunzit/oh_snap/v1.1.0/great_old_ones-20261210-155859
+record=.yunzit/oh_snap/v1.1.0/great_old_ones-20261210-155859-12345
 ```
 
 切出后：文件为空。
@@ -651,7 +648,7 @@ source ~/.zshrc
 - 该仓是空仓库（没有任何 commit）
 - 有未完成的 merge/rebase
 
-**处理**：先手工解决该仓的问题，然后重新 `yunzit applysnap`。切入失败会整体回滚，不会留下半成品。
+**处理**：先检查是否保留了恢复状态；若有，核对对应仓库并完成 `yunzit outsnap` 后再重新切入。切入失败会尝试回滚，但异常中断或回滚失败时可能保留未完成记录。
 
 ### Q4: 切出后发现改动丢了
 
@@ -659,9 +656,9 @@ source ~/.zshrc
 
 1. 看 `git stash list` 里是否还有 `cy is coming` 开头的条目
 2. 看 `.yunzit/Azathoth/<快照名>/` 下的归档文件，里面记录了 stash 的 sha
-3. 用 `git stash apply <sha>` 手工恢复
+3. 核对恢复状态及 stash 后，必要时用 `git stash apply --index <sha>` 手工恢复
 
-**注意**：如果切出过程中某仓恢复失败，会打印警告并继续处理其它仓。请查看警告列表。
+**注意**：如果切出过程中某仓恢复失败，会打印警告并继续处理其它仓。命令返回非零并保留恢复状态；请查看警告列表，不要盲目重复应用 stash。
 
 ### Q5: 如何删除 `.yunzit` 目录从头再来
 
