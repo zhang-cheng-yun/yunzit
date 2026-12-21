@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 base=/home_c/cyzhang/test_yunzit
-Y=$base/yunzit-candidate
+Y=${YUNZIT_BIN:-$(cd "$(dirname "$0")/.." && pwd -P)/yunzit}
 w=$(mktemp -d "$base/regression.XXXXXX")
 echo "test dir: $w"
 mk_repo() {
@@ -42,8 +42,9 @@ if "$Y" outsnap; then exit 1; fi
 # leave isolated state for inspection
 mkdir "$w/rootcase"; cd "$w/rootcase"; mk_repo .; echo .yunzit/ >> .git/info/exclude
 "$Y" init; "$Y" csnap root; "$Y" applysnap root; "$Y" outsnap
-mkdir "$w/emptycase"; cd "$w/emptycase"; git init -q empty; "$Y" init
-if "$Y" csnap empty; then exit 1; fi
+mkdir "$w/emptycase"; cd "$w/emptycase"; git init -q empty
+if "$Y" init; then exit 1; fi
+[ ! -e .yunzit ]
 mkdir "$w/nestedcase"; cd "$w/nestedcase"; mk_repo outer; mk_repo outer/inner; "$Y" init; [ "$(sed -n '2,$p' .yunzit/map)" = outer ]
 if "$Y" csnap .hidden; then exit 1; fi
 echo PASS

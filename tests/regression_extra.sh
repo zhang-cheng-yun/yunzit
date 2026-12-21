@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 base=/home_c/cyzhang/test_yunzit
-Y=$base/yunzit-candidate
+Y=${YUNZIT_BIN:-$(cd "$(dirname "$0")/.." && pwd -P)/yunzit}
 w=$(mktemp -d "$base/extra.XXXXXX")
 echo "test dir: $w"
 mk_repo() {

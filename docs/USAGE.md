@@ -87,7 +87,7 @@ yunzit init
 输出：
 
 ```
-正在扫描 git 仓库（找到 .git 后不再深入其子目录）...
+正在扫描有效 Git 工作区（排除 .repo、.git、.yunzit）...
 根目录: /home/user/my-project
 
 ----------------------------------------
@@ -135,22 +135,14 @@ yunzit csnap baseline
 yunzit applysnap baseline
 ```
 
-输出：
+输出示例（未提交改动时，Git 自身也可能打印 stash 信息）：
 
 ```
-正在切入快照: baseline
-备份记录: /home/user/my-project/.yunzit/oh_snap/baseline/great_old_ones-20261210-160000
-----------------------------------------
-   1. build                                    stash 已保存
-   2. kernel                                   无改动
-   3. uboot                                    无改动
-   4. tools                                    无改动
-----------------------------------------
+Saved working directory and index state On main: cy is coming <时间戳>
 [ok] 已切入快照: baseline
-  切换仓库: 4 个
-  备份记录: /home/user/my-project/.yunzit/oh_snap/baseline/great_old_ones-20261210-160000
-切出: yunzit outsnap
 ```
+
+恢复记录路径保存在 `.yunzit/status` 中；具体进度以命令输出和记录文件为准。
 
 ### 步骤 4：切出（恢复原状）
 
@@ -158,21 +150,15 @@ yunzit applysnap baseline
 yunzit outsnap
 ```
 
-输出：
+输出示例：
 
 ```
-正在切出快照: baseline
-依据记录: /home/user/my-project/.yunzit/oh_snap/baseline/great_old_ones-20261210-160000
-----------------------------------------
-   1. build                                    已恢复改动
-   2. kernel                                   已恢复
-   3. uboot                                    已恢复
-   4. tools                                    已恢复
-----------------------------------------
+[ok] 已恢复: build
+[ok] 已恢复: kernel
 [ok] 已切出快照: baseline
-  恢复仓库: 4 个
-  归档位置: /home/user/my-project/.yunzit/Azathoth/baseline/great_old_ones-20261210-160000
 ```
+
+恢复失败时会打印错误、返回非零并保留活动恢复状态。
 
 ---
 
@@ -191,7 +177,7 @@ yunzit init
 
 **行为**：
 
-- 扫描当前目录下所有 git 仓库（找到 `.git` 后不再深入其子目录）
+- 扫描当前目录下最外层 git 仓库（确认真实工作区根后才停止下探）
 - 创建 `.yunzit/` 目录
 - 生成 `.yunzit/map`（第 1 行根目录，之后每行一个仓库路径）
 - 创建空目录 `.yunzit/oh_snap/` 和 `.yunzit/Azathoth/`
@@ -201,8 +187,16 @@ yunzit init
 - 当前目录已有 `.yunzit/` 时会报错，不会覆盖
 - 找不到任何 git 仓库时报错退出
 - 嵌套的 git 仓库（子模块）不会被单独识别
+- 空仓或清单中有失效仓库时，拒绝生成不完整快照
 
 ---
+
+#### 更新清单与排查问题
+
+- `yunzit doctor`：只读检查元数据、清单差异、HEAD、Git 操作、改动、锁及活动恢复记录。`+` 是新发现的仓，`-` 是清单中已不再扫描到的仓。改动只警告。发现锁时先退出；活动恢复、清单变化或异常返回非零。检查通过不等于任意快照都能切入。
+- `yunzit rescan`：从工作区任意子目录运行，列出增删差异并替换清单。扫描失败、未找到有效仓或存在活动恢复状态时拒绝更新。不会改变已有快照和归档，也不执行 Git 切换。
+- `.yunzit/ignore`：可选文件，每行一个相对于工作区根的目录（例如 `_release/` 或 `proj/tmp`），末尾 `/` 可省略。空行和开头为 `#` 的行跳过，空格按原样保留，不展开通配符。编辑后运行 `rescan`。这是扫描规则，不回溯修改已有快照中的 `ignore` 字段。
+- 扫描不进入 `.repo`、`.git`、`.yunzit` 或符号链接目录。空 `.git` 仅告警并继续下探；无法识别的非空 Git 标记、无提交的仓库会阻止初始化或更新。不要删除 SDK 的 Git 管理数据。
 
 ### 3.2 `yunzit csnap <名称>`
 
@@ -235,7 +229,7 @@ yunzit csnap before-kernel-update
 
 - 抓取时**无条件记录所有仓库**
 - 某仓有未提交改动时会打印警告，但不影响快照生成
-- 快照只记录 commit 号，**不保存未提交改动的内容**
+- 快照只记录 commit ID，**不保存未提交改动的内容**；未忽略的未提交内容只在切入时尝试 stash
 
 ---
 
@@ -286,7 +280,7 @@ yunzit delsnap <快照名称>
 
 ### 3.5 `yunzit applysnap <名称>`（切入）
 
-**作用**：把整个工作区切换到某个快照记录的状态，同时完整备份当前状态。
+**作用**：把受管理仓切换到快照记录的提交；切入前预检 Git 操作状态，并尝试保存未忽略的未提交和未跟踪改动。这不是独立备份。
 
 **用法**：
 
@@ -297,16 +291,13 @@ yunzit applysnap <快照名称>
 **处理流程**：
 
 1. 检查当前是否已处于切入状态（是则报错）
-2. 预检所有受管理仓。发现正在进行的 merge、rebase、cherry-pick、revert 或未合并索引时，切入会在改动任何仓之前退出。通过预检后，写入完整恢复计划和活动状态。
-3. 对每个快照中 `ignore=0` 的仓库：
-   - 记录当前分支和 commit
-   - 有未提交改动 → `git stash` 保存（消息：`cy is coming <时间戳>`）
-   - 切换到快照记录的 commit（detached HEAD）
-4. 写入 `.yunzit/status` 记录状态
+2. 在改动任何仓库前，预检所有受管理仓的 Git 操作状态、目标提交及记录路径。
+3. 写入完整恢复计划及活动状态。
+4. 对每个快照中未忽略的仓库，逐步记录进度；必要时 `git stash push -u`，再切到目标提交（detached HEAD）。
 
 **重要特性**：
 
-- **未提交改动会被自动 stash**，不会丢失（含未跟踪文件）
+- 尝试 stash 未忽略的未提交改动和未跟踪文件；忽略文件不纳入，失败时保留恢复记录
 - **切换失败时尝试回滚**；回滚不完整或结果不确定时保留恢复状态
 - 被标为 `ignore=1` 的仓完全不被触碰
 
@@ -328,7 +319,7 @@ yunzit outsnap
 2. 读取 `great_old_ones` 备份文件
 3. 对每个仓库：
    - 恢复原分支和 commit
-   - 用 `git stash apply --index` 恢复之前保存的暂存区与工作区改动
+   - 用 `git stash apply --index` 恢复之前保存的暂存区与工作区改动；stash 删除失败时条目可能仍存在
 4. 所有仓恢复成功后，把备份文件归档到 `.yunzit/Azathoth/<快照名>/`
 5. 清空 `.yunzit/status`
 
@@ -337,7 +328,7 @@ yunzit outsnap
 - 归档文件**不会自动删除**，可用 `yunzit es` 管理
 - 完整切出后状态文件为空，可以再次切入其它快照
 - 若存在新增改动、原分支移动或其他恢复失败，返回非零并保留状态；解除故障后可重试。
-- `outsnap` 会先校验完整的恢复记录。当前格式带 `recovery_format=3`，旧活动记录无法用于切出。旧快照仍可用于新的切入。
+- `outsnap` 会先校验完整的恢复记录。当前格式带 `recovery_format=3`，旧活动记录无法用于切出；旧快照 `info` 仍可用于新的切入。SHA-256 摘要能检测意外损坏和普通编辑，不是防篡改认证；另外会核对标为 `done` 的实际分支与 HEAD。
 - 如果某个仓的 stash 应用结果不确定，普通切出会保留该仓的状态，继续处理其他仓。确认原分支和原提交仍在、索引与工作区没有上次应用留下的内容，并已备份和移走冲突文件后，可运行 `yunzit outsnap --retry-stash <仓库相对路径>`。仓库相对路径以 yunzit 工作区根为准。该命令仅重试指定仓。如还有待恢复仓，接着运行 `yunzit outsnap`。如果 stash 已部分应用，先人工核对并保存已恢复数据，再处理冲突。
 
 ---
@@ -439,7 +430,22 @@ cd "$(yunzit root)"
 
 ---
 
-### 3.10 `ycd`（可选命令）
+### 3.10 `yunzit in-workspace [--quiet]`
+
+**作用**：判断当前目录是否在 yunzit 工作区内，不修改任何文件。与 `yunzit root` 使用同一规则：沿当前目录的实际路径向上查找最近的、不是符号链接的 `.yunzit` 目录。工作区根目录及其子目录都算在工作区内；此命令不验证元数据，也不判断当前 Git 仓是否受快照管理。
+
+```bash
+yunzit in-workspace                 # 显示判断结果；在工作区内时也显示根目录
+if yunzit in-workspace --quiet; then
+  echo '当前目录在 yunzit 工作区内'
+fi
+```
+
+退出码：`0` 在工作区内，`1` 不在工作区内，`2` 参数错误（诊断仍输出到 stderr）。
+
+---
+
+### 3.11 `ycd`（可选命令）
 
 **作用**：从任意子目录跳转到 yunzit 根目录。
 
@@ -640,38 +646,29 @@ source ~/.zshrc
 
 切出时会恢复原分支。
 
-### Q3: 切入时提示某仓 stash 失败
+### Q3: 切入预检或 stash 失败
 
 **可能原因**：
 
-- 该仓有 stash 冲突
-- 该仓是空仓库（没有任何 commit）
-- 有未完成的 merge/rebase
+- merge/rebase/cherry-pick/revert 等操作正在进行，或索引有未合并条目。此时会在改动任何仓之前拒绝切入。
+- 仓库或目标提交校验失败。
+- `git stash` 失败，或 stash 后仍有改动。
 
-**处理**：先检查是否保留了恢复状态；若有，核对对应仓库并完成 `yunzit outsnap` 后再重新切入。切入失败会尝试回滚，但异常中断或回滚失败时可能保留未完成记录。
+**处理**：预检失败时按 Git 的操作流程完成或中止进行中的操作，再重试。先检查是否已经留下恢复状态；若有，按恢复记录核对，不要直接重新切入。切入失败会尝试回滚，但异常中断或回滚失败时可能保留恢复记录。
 
 ### Q4: 切出后发现改动丢了
 
 **检查顺序**：
 
-1. 看 `git stash list` 里是否还有 `cy is coming` 开头的条目
-2. 看 `.yunzit/Azathoth/<快照名>/` 下的归档文件，里面记录了 stash 的 sha
-3. 核对恢复状态及 stash 后，必要时用 `git stash apply --index <sha>` 手工恢复
+1. 先查看 `.yunzit/status` 和其指向的活动恢复记录；如果活动状态仍在，记录中的 stash SHA 及阶段可帮助定位。
+2. `outsnap` 返回成功后，stash 仍可能因为删除失败而留在 `git stash list`；不要因此再次应用。
+3. 仅在核对分支、HEAD、索引、工作区、恢复阶段和 stash 内容后，才手工执行 `git stash apply --index <sha>`。如果记录处于 `applying`，可在确认现场干净且冲突双方另有保存后使用 `yunzit outsnap --retry-stash <仓库相对路径>`。
 
-**注意**：如果切出过程中某仓恢复失败，会打印警告并继续处理其它仓。命令返回非零并保留恢复状态；请查看警告列表，不要盲目重复应用 stash。
+**注意**：如果切出过程中某仓恢复失败，会打印警告并继续处理其它仓，返回非零并保留恢复状态。stash 条目仍存在不一定表示未恢复（可能是删除 stash 失败）；不要盲目重复应用。
 
-### Q5: 如何删除 `.yunzit` 目录从头再来
+### Q5: 仓库目录有变化，如何更新？
 
-```bash
-# 如果当前处于切入状态，先切出
-yunzit outsnap
-
-# 删除元数据
-rm -rf .yunzit
-
-# 重新初始化
-yunzit init
-```
+先执行 `yunzit doctor`，核对新增和移除的仓库，再执行 `yunzit rescan`。若存在活动恢复状态，先核对并完成恢复。不要为刷新清单而删除 `.yunzit`。
 
 ### Q6: 快照会占用多少空间
 
