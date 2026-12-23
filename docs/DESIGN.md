@@ -156,6 +156,7 @@ record=.yunzit/oh_snap/v1.1.0/great_old_ones-<时间戳>-<pid>
 |---|---|---|
 | `yunzit init` | 初始化工作区 | ✅ 已实现 |
 | `yunzit rescan` | 更新清单 | ✅ 已实现 |
+| `yunzit force-reset` | **不可撤销**：先预检，输入 `yes` 才恢复至各仓 HEAD 并清理未跟踪及忽略文件；`no` 取消。需要 Python 3 | ✅ 已实现 |
 | `yunzit doctor` | 只读检查 | ✅ 已实现 |
 | `yunzit csnap <名称>` | 创建快照 | ✅ 已实现 |
 | `yunzit list` | 列出快照 | ✅ 已实现 |
@@ -314,6 +315,10 @@ esac
 
 ---
 
+### 3.9 `force-reset`（危险操作）
+
+仅接受无参数交互调用。Python 3 解析 NUL 分隔的 Git 状态并计算索引、改动内容与清理范围的指纹。仅对待清理仓询问一次 yes/no，确认后逐仓复核，变化则跳过。工作区锁不阻止外部写入，复核与执行不是原子操作。持有工作区锁后检查活动状态，若存在则不执行任何仓的清理。逐仓验证实际工作区、HEAD、索引锁及操作状态，保护 `.yunzit`、`.repo`。依次执行 `git restore --staged -- .`、`git restore --no-recurse-submodules -- .`、`git clean -xdf -e .yunzit -e .repo -- .`。空树没有匹配路径时跳过不适用的 restore。任一步失败停止该仓操作，继续其他仓，汇总失败并返回非零。不创建恢复计划或 stash，不提供回滚。
+
 ## 四、与 shell 的配合
 
 ### 4.1 问题
@@ -371,7 +376,7 @@ ycd() {
 | 依赖 | bash 4+, git 及常见 Unix 工具（find、awk、sha256sum、head、tail、od、sed、grep、mktemp 等） | Linux 环境验证通过；macOS 未验证 |
 | 文件形式 | 单文件脚本 | 部署简单，拷贝即用 |
 | 配色 | ANSI 转义 | 区分 ok/warn/error |
-| 交互 | 无（全部参数驱动） | 便于脚本化和自动化 |
+| 交互 | force-reset 必须在终端确认 | 其他命令使用参数驱动 |
 
 ### 5.2 代码结构
 

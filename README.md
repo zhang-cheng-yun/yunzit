@@ -75,6 +75,7 @@ yunzit outsnap
 | 命令 | 功能 |
 |---|---|
 | `yunzit init` | 初始化工作区 |
+| `yunzit force-reset` | **不可撤销**：先预检，输入 `yes` 才恢复至各仓 HEAD 并清理未跟踪及忽略文件；`no` 取消。需要 Python 3 |
 | `yunzit doctor` | 只读检查清单、仓库与恢复状态 |
 | `yunzit rescan` | 重新扫描并原子更新清单，不改变已有快照 |
 | `yunzit csnap <名称>` | 创建快照 |
