@@ -51,24 +51,22 @@ yunzit --version
 
 ## 快速开始
 
+输入 `yunzit` 查看分类速查，`yunzit help` 查看操作示例、异常恢复和清理风险。
+
 ```bash
-cd <你的多仓项目根目录>
-
-# 初始化
+# 在项目根目录首次使用
 yunzit init
-
-# 创建快照
-yunzit csnap v1.0
-
-# 查看快照
+yunzit csnap org    # org 是自定义快照名，只记录各仓的提交
 yunzit list
 
-# 切入快照（预检后尝试 stash 未忽略的改动）
-yunzit applysnap v1.0
-
-# 切出（恢复切入前的状态）
+# 日后需要验证 org 时
+yunzit status
+yunzit applysnap org
+# 完成验证，另存验证期间的新改动后切出
 yunzit outsnap
 ```
+
+切出失败时先运行 `yunzit doctor`，不要删除恢复记录。`force-reset` 是永久清理，不是切出命令。
 
 ## 命令
 
@@ -88,7 +86,8 @@ yunzit outsnap
 | `yunzit status` | 查看各仓状态 |
 | `yunzit root` | 输出根目录路径 |
 | `yunzit in-workspace [--quiet]` | 判断当前目录是否在工作区内；内 `0`、外 `1`，`--quiet` 不输出判断结果 |
-| `yunzit help` | 完整帮助 |
+| `yunzit help` | 查看操作示例和故障处理 |
+| `yunzit version` | 查看版本号 |
 | `ycd` | 跳转到根目录（需配置） |
 
 ## 文档

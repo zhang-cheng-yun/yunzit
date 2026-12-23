@@ -1151,101 +1151,92 @@ cmd_force_reset() {
   [ "$skipped" = 0 ] && [ "$failed" = 0 ]
 }
 
-# =========================================================
-# 简短用法
-# =========================================================
+# 无参数给出速查；help 单独按使用场景展开，不重复打印速查表。
 cmd_usage() {
   cat <<EOF
-yunzit - 多 git 仓库快照管理工具 v$YZ_VERSION
+${C_BLD}yunzit v$YZ_VERSION${C_RST} — 多 Git 仓库快照管理
+用法：yunzit <命令> [参数]       示例：yunzit csnap org
 
-用法:
-  yunzit init                   在当前目录初始化 yunzit 工作区
-  yunzit rescan                 重新扫描并更新仓库清单，保留已有快照
-  yunzit doctor                 只读检查仓库、清单变化和恢复状态
-  yunzit force-reset            先预检，输入 yes 后永久丢弃改动并清理未跟踪、忽略文件
-  yunzit csnap <名称>           创建快照（记录所有有效仓的分支和 commit）
-  yunzit list                   列出所有快照
-  yunzit delsnap <名称>         删除指定快照
-  yunzit applysnap <名称>       切入快照（预检并尝试 stash 未忽略改动）
-  yunzit outsnap                切出快照（恢复切入前的状态）
-  yunzit outsnap --retry-stash <仓库相对路径>  核对现场后仅重试该仓的 stash
-  yunzit es [名称] [文件]       查看/删除归档
-  yunzit status                 查看当前工作区所有仓的状态
-  yunzit root                   输出 yunzit 根目录的绝对路径
-  yunzit in-workspace [--quiet]  判断当前目录是否在 yunzit 工作区内
-  yunzit help                   显示完整说明
+${C_BLD}工作区${C_RST}
+  init                       首次使用：在项目根目录建立仓库清单
+  status                     查看各仓的分支、提交和改动
+  doctor                     只读检查仓库、清单和恢复状态
+  rescan                     重新扫描并更新清单，保留已有快照
+  root                       输出工作区根目录
+  in-workspace [--quiet]     判断当前目录是否在工作区内
+
+${C_BLD}快照${C_RST}
+  csnap <名称>               记录各仓当前提交，不保存未提交内容
+  list                       列出已有快照
+  applysnap <名称>           切到快照，切换前尝试用 stash 保存改动
+  outsnap                    回到切入前的分支和提交，恢复改动
+  outsnap --retry-stash <仓库相对路径>  核对冲突后重试指定仓
+  delsnap <名称>             删除指定快照
+
+${C_BLD}归档与帮助${C_RST}
+  es                         查看历史恢复记录；删除方式见 help
+  help                       查看操作示例和故障处理
+  version                    查看版本号
+
+${C_RED}${C_BLD}危险操作（不可撤销）${C_RST}
+  force-reset                先预检，输入 yes 后丢弃改动及未跟踪、忽略文件
 EOF
 }
 
-# =========================================================
-# 完整帮助
-# =========================================================
 cmd_help() {
-  cmd_usage
-  cat <<'EOF'
+  cat <<EOF
+${C_BLD}yunzit v$YZ_VERSION${C_RST} — 把多个本地 Git 仓库切到指定提交，再切回来
 
-说明:
-  init       扫描有效的最外层工作区，忽略 .repo 管理目录，穿过空 .git 占位目录。
-  rescan     按同一规则更新 map；.yunzit/ignore 每行指定一个根相对目录，
-             不支持通配符。已有快照不变，有活动恢复状态时拒绝更新。
-  doctor     只读检查；清单变化、未结束 Git 操作、锁或活动恢复状态返回非零。
-             单纯存在未提交改动只警告。
-  force-reset  交互终端中预检整个 map；输入 yes 执行，no 取消。需要 Python 3。
-               确认后逐仓复核，发生变化的仓跳过；恢复到各自当前 HEAD。
-               不创建 stash，不拉取或切换分支。跳过异常仓并返回非零；
-               有活动恢复状态或工作区锁时整次拒绝。不会用快照恢复删除的文件。
-  csnap      只记录每个仓的 commit 号，不保存未提交改动的内容。
-             有未提交改动的仓会给出警告。
-  applysnap  依据快照 info 切换到对应 commit：
-               1. 预检全部受管理仓，遇到进行中的 Git 操作则停止切入
-               2. 写入 great_old_ones 恢复计划和活动状态
-               3. 逐仓保存未提交改动，记录进度，并切换到目标 commit
-             被标为 ignore=1 的仓会被跳过。
-  outsnap    校验恢复记录，恢复原分支、提交、暂存区和工作区。
-             部分失败保留状态并返回非零。核对现场后可使用
-             --retry-stash <仓库相对路径> 重试指定仓。
-             所有需要恢复的仓完成后，记录会归档到 .yunzit/Azathoth/<快照名>/。
-  in-workspace  与 root 使用相同的工作区查找规则，不修改文件。
-                工作区内返回 0，工作区外返回 1，参数错误返回 2。
-                --quiet 不输出判断结果。
-  es         管理归档。无参数列出全部归档；
-             es <快照名> 删除该快照的全部归档；
-             es <快照名> <文件名> 删除单个归档；
-             es --all 删除全部归档。
+${C_BLD}第一次使用：记住今天的版本${C_RST}
+  在项目根目录执行。org 是自定义快照名，含空格时请加引号。
+  ${C_CYN}yunzit init${C_RST}                 首次建立仓库清单，已初始化则跳过
+  ${C_CYN}yunzit csnap org${C_RST}            记录各仓当前提交
+  ${C_CYN}yunzit list${C_RST}                 查看有哪些快照
+  ${C_YEL}快照只记录提交，不备份未提交的文件，也不会上传代码。${C_RST}
 
-目录结构:
-  .yunzit/
-    map                     第 1 行=根目录绝对路径，其后每行一个仓的相对路径
-    status                  当前状态（切入快照时记录 snap= 和 record=）
-    oh_snap/
-      <快照名>/
-        info                快照元信息 + 每个仓的分支/commit/ignore
-        great_old_ones-*    切入前的状态记录（切出时归档）
-    Azathoth/
-      <快照名>/
-        great_old_ones-*    已归档的切入记录
+${C_BLD}以后要验证 org，再回到现在的版本${C_RST}
+  ${C_CYN}yunzit status${C_RST}               先看各仓的分支、提交和改动
+  ${C_CYN}yunzit applysnap org${C_RST}        切到 org，验证或编译
+  ${C_CYN}yunzit outsnap${C_RST}              验证结束后，恢复切入前的状态
 
-快照 info 字段:
-  序号|相对路径|分支|commit|改动文件数|ignore
-  ignore: 0=受管理（默认），1=忽略（applysnap 时跳过）
+  切入前会检查仓库，并尝试用 Git stash 保存已暂存、未暂存和
+  未跟踪的改动，不含忽略文件。切入后显示 detached HEAD 属正常现象。
+  切出前请另存验证期间的新改动。切出会恢复原分支或原 detached HEAD、
+  原提交、暂存区和工作区，不会强制回拨已移动的分支。
 
-配合 shell 命令跳转到根目录:
-  ycd() {
-    local r
-    r=$(yunzit root) || return 1
-    cd "$r" && printf '已跳转到 yunzit 根目录: %s\n' "$r"
-  }
-  用法: ycd
+${C_BLD}仓库新增、移除，或清单数量不对？${C_RST}
+  ${C_CYN}yunzit doctor${C_RST}               只读检查，查看新增、移除及异常仓
+  ${C_CYN}yunzit rescan${C_RST}               确认差异后更新清单，不改已有快照
+  扫描只收录最外层有效仓，跳过 .repo，遇到空 .git 会继续向下查找。
+  全局排除：在 .yunzit/ignore 中每行写一个根相对目录，再运行 rescan。
+  只对某个快照排除：切入前将 .yunzit/oh_snap/<名称>/info 中对应仓的最后一列改为 1。
 
-示例:
-  cd /path/to/project
-  yunzit init
-  yunzit csnap v1.1.0
-  yunzit applysnap v1.1.0    # 切入
-  yunzit outsnap             # 切出
-  yunzit list
-  yunzit es                  # 查看归档
-  yunzit delsnap v1.1.0
+${C_BLD}切出失败怎么办？${C_RST}
+  保留 .yunzit 和 stash。先看报错和 doctor，解决仓库缺失、锁等问题后，
+  再运行 ${C_CYN}yunzit outsnap${C_RST}。已恢复的仓不会重复应用 stash。
+  若提示“stash 应用结果不确定”，先保存冲突双方的内容，确认仍在原分支
+  和原提交，且索引和工作区没有残留改动，再按工作区相对路径重试，例如：
+  ${C_CYN}yunzit outsnap --retry-stash opensource/kernel${C_RST}
+  此命令只重试指定仓；若仍有待恢复仓，再运行 yunzit outsnap。
+  若是“stash 保存结果不确定”或记录校验失败，请人工核对，不要强制清理。
+
+${C_BLD}查路径、管理快照和归档${C_RST}
+  yunzit root                       输出工作区根目录的绝对路径
+  yunzit in-workspace [--quiet]     工作区内返回 0，外部返回 1；--quiet 静默
+  yunzit delsnap <名称>             删除快照，不删除仓库或历史归档
+  yunzit es                         列出已完成切出的恢复记录
+  yunzit es <快照名> <文件名>       删除一条归档
+  yunzit es <快照名>                删除该快照的全部归档
+  yunzit es --all                   删除全部归档
+
+${C_RED}${C_BLD}危险操作：永久丢弃本地改动，不是切出快照${C_RST}
+  ${C_RED}yunzit force-reset${C_RST}            检查整个清单，显示各仓将清理的内容
+  输入 no 取消；输入 yes 后恢复到各仓当前本地 HEAD，丢弃暂存与未暂存
+  改动，删除未跟踪及忽略文件（包括本地配置和构建产物）。不创建 stash。
+  需要交互终端和 Python 3。存在活动恢复状态时拒绝执行；异常仓或确认
+  期间发生变化的仓会跳过，其他仓仍会清理。请先备份重要文件。
+
+  yunzit 查看命令速查；yunzit help 显示本指南；yunzit version 查看版本号。
 EOF
 }
 

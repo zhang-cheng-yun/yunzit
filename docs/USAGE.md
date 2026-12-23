@@ -67,6 +67,10 @@ ycd() {
 
 ## 二、快速开始
 
+在终端里输入 `yunzit` 查看按用途分组的命令速查。输入 `yunzit help`（或 `yunzit -h`、`yunzit --help`）查看从创建到切出的示例、异常处理和危险操作说明。`yunzit version` 显示版本号。
+
+帮助里的 `org` 和下文的 `baseline` 都是自定义快照名。想回到切入前的状态，请用 `yunzit outsnap`；不要用会永久删除改动的 `yunzit force-reset`。
+
 假设你有一个包含多个 git 仓库的项目：
 
 ```
